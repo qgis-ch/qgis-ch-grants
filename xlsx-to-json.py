@@ -20,7 +20,6 @@ output = {
     "titel": f"QGIS-CH Sponsoring Projects {os.environ['GRANTS_YEAR']} Voting",
     "budget_limit": int(os.environ['GRANTS_LIMIT']),
     "waehrung": "CHF",
-    "admin_password": os.environ['ADMIN_PASSWORD'],
     "projekte": projekte
 }
 

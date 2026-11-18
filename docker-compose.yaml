@@ -4,9 +4,7 @@ services:
     container_name: qgis-ch-grants-${GRANTS_YEAR}
     ports:
       - "8501:8501"
-    environment:
-      - STREAMLIT _SERVER_PORT=8501
-      - STREAMLIT_SERVER_ADDRESS=0.0.0.0
+    env_file: .env
     volumes:
       - ./data/:/app/data/
     healthcheck:

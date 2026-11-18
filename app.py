@@ -2,14 +2,22 @@ import streamlit as st
 import json
 import sqlite3
 import pandas as pd
+import hmac
+import math
 import os
 import re
+import time
 
 # --- KONFIGURATION ---
 CONFIG_FILE = 'data/projekte.json'
 DB_FILE = 'data/votes.db'
 TOKENS_FILE = 'data/tokens.txt'
 LOGO_FILE = 'logo.png'
+
+# Admin-Zugang: Passwort kommt aus der Umgebung, nicht aus projekte.json
+ADMIN_PASSWORD = os.environ.get('ADMIN_PASSWORD', '')
+ADMIN_MAX_FAILED = 5          # Fehlversuche ...
+ADMIN_WINDOW_SECONDS = 15 * 60  # ... innerhalb dieses Zeitfensters sperren den Login
 
 EMAIL_MAX_LENGTH = 254
 EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}$")
@@ -43,12 +51,45 @@ def init_db():
                   total_cost INTEGER, 
                   timestamp DATETIME DEFAULT CURRENT_TIMESTAMP)''')
     
+    # Fehlversuche beim Admin-Login (global, nicht pro Session)
+    c.execute("CREATE TABLE IF NOT EXISTS admin_login_attempts (ts REAL NOT NULL)")
+
     # MIGRATION: Prüfen, ob Spalte 'email' schon existiert (für Update von alter Version)
     c.execute("PRAGMA table_info(votes)")
     columns = [info[1] for info in c.fetchall()]
     if 'email' not in columns:
         c.execute("ALTER TABLE votes ADD COLUMN email TEXT")
         
+    conn.commit()
+    conn.close()
+
+def check_admin_password(candidate):
+    # Als bytes vergleichen: compare_digest wirft bei Nicht-ASCII-str einen TypeError
+    return hmac.compare_digest(candidate.encode('utf-8'), ADMIN_PASSWORD.encode('utf-8'))
+
+def admin_lock_remaining():
+    """Sekunden, bis der Admin-Login wieder möglich ist (0 = nicht gesperrt)."""
+    now = time.time()
+    conn = sqlite3.connect(DB_FILE)
+    try:
+        rows = conn.execute("SELECT ts FROM admin_login_attempts WHERE ts > ? ORDER BY ts",
+                            (now - ADMIN_WINDOW_SECONDS,)).fetchall()
+    finally:
+        conn.close()
+    if len(rows) < ADMIN_MAX_FAILED:
+        return 0
+    return max(0, rows[-ADMIN_MAX_FAILED][0] + ADMIN_WINDOW_SECONDS - now)
+
+def record_admin_attempt():
+    conn = sqlite3.connect(DB_FILE)
+    conn.execute("DELETE FROM admin_login_attempts WHERE ts <= ?", (time.time() - ADMIN_WINDOW_SECONDS,))
+    conn.execute("INSERT INTO admin_login_attempts (ts) VALUES (?)", (time.time(),))
+    conn.commit()
+    conn.close()
+
+def clear_admin_attempts():
+    conn = sqlite3.connect(DB_FILE)
+    conn.execute("DELETE FROM admin_login_attempts")
     conn.commit()
     conn.close()
 
@@ -99,13 +140,28 @@ if 'user_type' not in st.session_state:
     st.session_state.user_type = None
 
 # --- SIDEBAR ---
+def logout():
+    st.session_state.pop('token', None)
+    st.session_state.user_type = None
+    st.rerun()
+
 with st.sidebar:
     st.header("Login")
-    mode = st.radio("Modus", ["Abstimmung", "Admin-Bereich"])
-    
+
+    # Nach dem Login wird der Login-Button der jeweiligen Rolle zum Logout-Button
+    logged_in = st.session_state.user_type is not None
+    if logged_in:
+        mode = "Abstimmung" if st.session_state.user_type == 'voter' else "Admin-Bereich"
+        st.caption(f"Angemeldet: {mode}")
+    else:
+        mode = st.radio("Modus", ["Abstimmung", "Admin-Bereich"])
+
     if mode == "Abstimmung":
-        token_input = st.text_input("Zugangscode", type="password")
-        if st.button("Starten"):
+        if not logged_in:
+            token_input = st.text_input("Zugangscode", type="password")
+        if st.button("Logout" if logged_in else "Starten", key="voter_auth_button"):
+            if logged_in:
+                logout()
             status = check_token_status(token_input)
             if status == "OK":
                 st.session_state.user_type = 'voter'
@@ -115,16 +171,27 @@ with st.sidebar:
                 st.error("Code bereits verwendet.")
             else:
                 st.error("Ungültiger Code.")
-                
+
     elif mode == "Admin-Bereich":
-        admin_pw = st.text_input("Admin Passwort", type="password")
-        if st.button("Login"):
-            if admin_pw == config['admin_password']:
-                st.session_state.user_type = 'admin'
-                st.success("Eingeloggt")
-                st.rerun()
-            else:
-                st.error("Falsches Passwort")
+        if not logged_in and not ADMIN_PASSWORD:
+            st.error("Admin-Login deaktiviert: ADMIN_PASSWORD ist nicht gesetzt.")
+        else:
+            if not logged_in:
+                admin_pw = st.text_input("Admin Passwort", type="password")
+            if st.button("Logout" if logged_in else "Login", key="admin_auth_button"):
+                if logged_in:
+                    logout()
+                wait = admin_lock_remaining()
+                if wait > 0:
+                    st.error(f"Zu viele Fehlversuche. Bitte in {math.ceil(wait / 60)} Min. erneut versuchen.")
+                else:
+                    record_admin_attempt()  # vor dem Vergleich zählen, damit parallele Versuche nicht durchrutschen
+                    if check_admin_password(admin_pw):
+                        clear_admin_attempts()
+                        st.session_state.user_type = 'admin'
+                        st.rerun()
+                    else:
+                        st.error("Falsches Passwort")
 
 # --- VOTER VIEW ---
 if st.session_state.user_type == 'voter':
