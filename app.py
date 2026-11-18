@@ -3,12 +3,26 @@ import json
 import sqlite3
 import pandas as pd
 import os
+import re
 
 # --- KONFIGURATION ---
 CONFIG_FILE = 'data/projekte.json'
 DB_FILE = 'data/votes.db'
 TOKENS_FILE = 'data/tokens.txt'
 LOGO_FILE = 'logo.png'
+
+EMAIL_MAX_LENGTH = 254
+EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}$")
+CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+def is_valid_email(email):
+    return len(email) <= EMAIL_MAX_LENGTH and EMAIL_RE.match(email) is not None
+
+def csv_safe(value):
+    """Verhindert Formel-Injection in Excel/LibreOffice (OWASP CSV Injection)."""
+    if isinstance(value, str) and value.startswith(CSV_FORMULA_PREFIXES):
+        return "'" + value
+    return value
 
 def load_config():
     with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
@@ -117,7 +131,7 @@ if st.session_state.user_type == 'voter':
     st.title(config['titel'])
     
     # E-Mail Abfrage
-    email = st.text_input("Deine offizielle QGIS-Mitglieder-E-Mail Adresse (Pflichtfeld). - Ton adresse oficielle de membre QGIS-CH.", placeholder="name@beispiel.ch")
+    email = st.text_input("Deine offizielle QGIS-Mitglieder-E-Mail Adresse (Pflichtfeld). - Ton adresse oficielle de membre QGIS-CH.", placeholder="name@beispiel.ch", max_chars=EMAIL_MAX_LENGTH).strip()
     
     st.write("---")
     st.write("Wähle deine Favoriten aus. - Choisis tes favorits:")
@@ -150,7 +164,7 @@ if st.session_state.user_type == 'voter':
     if over_budget:
         st.error(f"⚠️ Budget exceeded by **{abs(remaining)} {currency}**!")
         st.button("Abstimmen - Voter", disabled=True)
-    elif not email or "@" not in email:
+    elif not is_valid_email(email):
         st.warning("Bitte gib eine gültige E-Mail Adresse ein. Veuillez fournir une adresse e-mail valide.")
         st.button("Abstimmen - Voter", disabled=True)
     else:
@@ -234,7 +248,7 @@ elif st.session_state.user_type == 'admin':
                 "Projekt IDs": row['selected_projects']
             })
             
-        export_df = pd.DataFrame(export_data)
+        export_df = pd.DataFrame(export_data).map(csv_safe)
         csv = export_df.to_csv(index=False).encode('utf-8')
         
         st.download_button(
