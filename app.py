@@ -2,9 +2,11 @@ import streamlit as st
 import json
 import sqlite3
 import pandas as pd
+import base64
 import hmac
 import math
 import os
+import random
 import re
 import time
 
@@ -114,18 +116,21 @@ def check_token_status(token):
     return "OK"
 
 def save_vote(token, email, selected_ids, total_cost):
-    conn = sqlite3.connect(DB_FILE)
-    c = conn.cursor()
+    """Gibt "OK", "USED" (Token schon verwendet) oder "ERROR" zurück."""
     ids_str = ",".join(selected_ids)
     try:
-        c.execute("INSERT INTO votes (token, email, selected_projects, total_cost) VALUES (?, ?, ?, ?)", 
-                  (token, email, ids_str, total_cost))
-        conn.commit()
-        return True
+        conn = sqlite3.connect(DB_FILE)
+        try:
+            conn.execute("INSERT INTO votes (token, email, selected_projects, total_cost) VALUES (?, ?, ?, ?)",
+                         (token, email, ids_str, total_cost))
+            conn.commit()
+        finally:
+            conn.close()
+        return "OK"
     except sqlite3.IntegrityError:
-        return False
-    finally:
-        conn.close()
+        return "USED"
+    except sqlite3.Error:
+        return "ERROR"
 
 # --- GUI LOGIK ---
 st.set_page_config(page_title=config['titel'], page_icon="📊")
@@ -138,6 +143,54 @@ init_db()
 
 if 'user_type' not in st.session_state:
     st.session_state.user_type = None
+
+# --- ANIMATION ---
+def logo_celebration(count=40):
+    """Lässt viele QGIS-CH-Logos über den Bildschirm aufsteigen (Ersatz für st.balloons)."""
+    if not os.path.exists(LOGO_FILE):
+        st.balloons()
+        return
+    with open(LOGO_FILE, 'rb') as f:
+        logo_b64 = base64.b64encode(f.read()).decode('ascii')
+
+    logos = []
+    for _ in range(count):
+        logos.append(
+            '<div class="qgis-logo-fly" style="'
+            f'left:{random.uniform(-5, 95):.1f}vw;'
+            f'width:{random.uniform(70, 160):.0f}px;'
+            f'animation-delay:{random.uniform(0, 2.5):.2f}s;'
+            f'animation-duration:{random.uniform(3.5, 6):.2f}s;'
+            f'--drift:{random.uniform(-120, 120):.0f}px;'
+            f'--rot:{random.uniform(-45, 45):.0f}deg"></div>'
+        )
+
+    st.html(f"""
+<style>
+.qgis-logo-fly {{
+    position: fixed;
+    bottom: -200px;
+    aspect-ratio: 200 / 144;
+    background: url("data:image/png;base64,{logo_b64}") center / contain no-repeat;
+    pointer-events: none;
+    z-index: 999999;
+    opacity: 0;
+    animation-name: qgis-logo-rise;
+    animation-timing-function: ease-out;
+    animation-fill-mode: forwards;
+}}
+@keyframes qgis-logo-rise {{
+    0%   {{ transform: translate(0, 0) rotate(0deg); opacity: 0; }}
+    8%   {{ opacity: 1; }}
+    85%  {{ opacity: 1; }}
+    100% {{ transform: translate(var(--drift), -125vh) rotate(var(--rot)); opacity: 0; }}
+}}
+@media (prefers-reduced-motion: reduce) {{
+    .qgis-logo-fly {{ display: none; }}
+}}
+</style>
+<div>{''.join(logos)}</div>
+""")
 
 # --- SIDEBAR ---
 def logout():
@@ -158,7 +211,8 @@ with st.sidebar:
 
     if mode == "Abstimmung":
         if not logged_in:
-            token_input = st.text_input("Zugangscode", type="password")
+            # Tokens bestehen nur aus Grossbuchstaben und Ziffern: Leerzeichen und Kleinschreibung tolerieren
+            token_input = st.text_input("Zugangscode - Code d'accès", type="password").strip().upper()
         if st.button("Logout" if logged_in else "Starten", key="voter_auth_button"):
             if logged_in:
                 logout()
@@ -166,11 +220,14 @@ with st.sidebar:
             if status == "OK":
                 st.session_state.user_type = 'voter'
                 st.session_state.token = token_input
+                st.session_state.vote_done = False
                 st.rerun()
             elif status == "USED":
-                st.error("Code bereits verwendet.")
+                st.error("Code bereits verwendet. - Code déjà utilisé.")
+            elif status == "ERROR_NO_TOKEN_FILE":
+                st.error("Die Abstimmung ist noch nicht eingerichtet. - Le vote n'est pas encore configuré.")
             else:
-                st.error("Ungültiger Code.")
+                st.error("Ungültiger Code. - Code invalide.")
 
     elif mode == "Admin-Bereich":
         if not logged_in and not ADMIN_PASSWORD:
@@ -196,70 +253,80 @@ with st.sidebar:
 # --- VOTER VIEW ---
 if st.session_state.user_type == 'voter':
     st.title(config['titel'])
-    
-    # E-Mail Abfrage
-    email = st.text_input("Deine offizielle QGIS-Mitglieder-E-Mail Adresse (Pflichtfeld). - Ton adresse oficielle de membre QGIS-CH.", placeholder="name@beispiel.ch", max_chars=EMAIL_MAX_LENGTH).strip()
-    
-    st.write("---")
-    st.write("Wähle deine Favoriten aus. - Choisis tes favorits:")
 
     limit = config['budget_limit']
     currency = config['waehrung']
-    
-    selected_projects = []
-    current_total = 0
-    
+
+    # E-Mail Abfrage
+    email = st.text_input("Deine offizielle QGIS-CH-Mitglieder-E-Mail-Adresse (Pflichtfeld). - Ton adresse e-mail officielle de membre QGIS-CH (obligatoire).", placeholder="name@beispiel.ch", max_chars=EMAIL_MAX_LENGTH).strip()
+    st.caption("🔒 Datenschutz: Deine E-Mail-Adresse wird zusammen mit deiner Stimme gespeichert und ist für die Admins einsehbar. Sie dient nur der Prüfung der Mitgliedschaft. "
+               "- Protection des données : ton adresse e-mail est enregistrée avec ton vote et visible pour les administrateurs. Elle sert uniquement à vérifier l'adhésion.")
+
+    st.write("---")
+    st.write(f"Wähle deine Favoriten aus, insgesamt höchstens {limit:,} {currency}. - Choisis tes favoris, au total {limit:,} {currency} au maximum.")
+
     # Checkboxen für Projekte
+    selected = []
     for p in config['projekte']:
         label = f"**{p['name']}**"
         if p.get('beschreibung'):
             label += f" - _{p['beschreibung']}_"
-            
-        is_selected = st.checkbox(f"{label}  \n💰 {p['kosten']} {currency}", key=p['id'])
-        
-        if is_selected:
-            current_total += p['kosten']
-            selected_projects.append(p['id'])
+        if st.checkbox(f"{label}  \n💰 {p['kosten']:,} {currency}", key=p['id']):
+            selected.append(p)
 
-    st.write("---")
-    
-    # Budget Status Check
+    selected_ids = [p['id'] for p in selected]
+    current_total = sum(p['kosten'] for p in selected)
     remaining = limit - current_total
     over_budget = current_total > limit
 
-    # Submit Button
+    # Zusammenfassung vor dem Absenden
+    st.write("---")
+    st.subheader("Deine Auswahl - Ta sélection")
+    if selected:
+        st.markdown("\n".join(f"- {p['name']}: {p['kosten']:,} {currency}" for p in selected))
+    st.progress(min(current_total / limit, 1.0) if limit > 0 else 0.0,
+                text=f"{current_total:,} / {limit:,} {currency}")
+
+    # Gründe, warum noch nicht abgestimmt werden kann
     if over_budget:
-        st.error(f"⚠️ Budget exceeded by **{abs(remaining)} {currency}**!")
-        st.button("Abstimmen - Voter", disabled=True)
-    elif not is_valid_email(email):
-        st.warning("Bitte gib eine gültige E-Mail Adresse ein. Veuillez fournir une adresse e-mail valide.")
-        st.button("Abstimmen - Voter", disabled=True)
-    else:
-        if st.button("✅ Send", type="primary", use_container_width=True):
-            if len(selected_projects) > 0:
-                if save_vote(st.session_state.token, email, selected_projects, current_total):
-                    st.balloons()
-                    st.success("Stimme gespeichert! Vielen Dank. - Vote enregistrée! Merci beaucoup.")
-                    del st.session_state['token']
-                    st.session_state.user_type = None
-                    st.button("Fertig! Zurück zum Start. Fini! Retour au début.")
-                else:
-                    st.error("Fehler beim Speichern. - Erreur lors de l'enregistrement.")
-            else:
-                st.warning("Bitte mindestens ein Projekt auswählen. - Veuillez choisir au moins un projet.")
-    
+        st.error(f"⚠️ Budget um {-remaining:,} {currency} überschritten. - Budget dépassé de {-remaining:,} {currency}.")
+    missing = []
+    if not selected:
+        missing.append("Bitte mindestens ein Projekt auswählen. - Choisis au moins un projet.")
+    if not is_valid_email(email):
+        missing.append("Bitte eine gültige E-Mail-Adresse eingeben. - Indique une adresse e-mail valide.")
+    for msg in missing:
+        st.info(msg)
+
+    can_vote = not over_budget and not missing
+    if can_vote:
+        st.caption("Nach dem Absenden kann die Stimme nicht mehr geändert werden. - Une fois envoyé, le vote ne peut plus être modifié.")
+
+    if st.button("✅ Abstimmen - Voter", type="primary", disabled=not can_vote, width="stretch"):
+        result = save_vote(st.session_state.token, email, selected_ids, current_total)
+        if result == "OK":
+            st.session_state.pop('token', None)
+            st.session_state.user_type = None
+            st.session_state.vote_done = True
+            st.session_state.celebrate = True
+            st.rerun()
+        elif result == "USED":
+            st.error("Mit diesem Code wurde bereits abgestimmt. - Ce code a déjà été utilisé pour voter.")
+        else:
+            st.error("Fehler beim Speichern, bitte später erneut versuchen. - Erreur lors de l'enregistrement, merci de réessayer plus tard.")
+
     # SIDEBAR Budget-Anzeige (Live-Update)
     with st.sidebar:
         st.write("---")
-        st.subheader("💰 Budget-Status")
-        
+        st.subheader("💰 Budget")
+
         if over_budget:
-            st.error(f"**Überschritten!**  \n{abs(remaining):,} {currency} zu viel")
+            st.error(f"**Überschritten! - Dépassé !**  \n{-remaining:,} {currency}")
         elif current_total == 0:
-            st.info(f"**Verfügbar:**  \n{limit:,} {currency}")
+            st.info(f"**Verfügbar - Disponible:**  \n{limit:,} {currency}")
         else:
-            st.success(f"**Verbleibend:**  \n{remaining:,} {currency}")
-            st.caption(f"Ausgewählt: {current_total:,} {currency}")
+            st.success(f"**Verbleibend - Restant:**  \n{remaining:,} {currency}")
+            st.caption(f"Ausgewählt - Sélectionné: {current_total:,} {currency}")
 
 
 # --- ADMIN VIEW ---
@@ -279,18 +346,25 @@ elif st.session_state.user_type == 'admin':
             if ids_str:
                 all_votes.extend(ids_str.split(','))
             
-        counts = pd.Series(all_votes).value_counts().reset_index()
-        counts.columns = ['id', 'stimmen']
-        
+        vote_counts = pd.Series(all_votes).value_counts()
+
         # Mapping erstellen: ID -> Name & Kosten
         proj_map = {p['id']: p for p in config['projekte']}
-        
-        counts['Projekt Name'] = counts['id'].apply(lambda x: proj_map.get(x, {}).get('name', 'Unbekannt'))
-        counts['Kosten'] = counts['id'].apply(lambda x: proj_map.get(x, {}).get('kosten', 0))
-        counts['Volumen (Stimmen * Kosten)'] = counts['stimmen'] * counts['Kosten']
-        
+
+        # Alle Projekte aus der Config, auch solche ohne Stimmen
+        rows = [{'Projekt Name': p['name'], 'stimmen': int(vote_counts.get(p['id'], 0)), 'Kosten': p['kosten']}
+                for p in config['projekte']]
+        # Stimmen für IDs, die nicht (mehr) in der Config stehen
+        rows += [{'Projekt Name': f"Unbekannt ({pid})", 'stimmen': int(n), 'Kosten': 0}
+                 for pid, n in vote_counts.items() if pid not in proj_map]
+
+        ranking = pd.DataFrame(rows)
+        ranking['Volumen (Stimmen * Kosten)'] = ranking['stimmen'] * ranking['Kosten']
+        ranking = ranking.sort_values(['stimmen', 'Projekt Name'], ascending=[False, True]).reset_index(drop=True)
+        ranking.index = ranking.index + 1  # Rang ab 1
+
         st.subheader("Rangliste")
-        st.dataframe(counts[['Projekt Name', 'stimmen', 'Kosten', 'Volumen (Stimmen * Kosten)']], use_container_width=True)
+        st.dataframe(ranking, width="stretch")
 
         # 2. Detaillierter CSV Export für Admins
         st.subheader("Daten Export")
@@ -327,5 +401,13 @@ elif st.session_state.user_type == 'admin':
     else:
         st.info("Noch keine Daten.")
 
+elif st.session_state.get('vote_done'):
+    if st.session_state.pop('celebrate', False):
+        logo_celebration()
+    st.success("Stimme gespeichert! Vielen Dank. - Vote enregistré ! Merci beaucoup.")
+    if st.button("Zurück zum Start - Retour au début"):
+        st.session_state.vote_done = False
+        st.rerun()
+
 else:
-    st.info("👈 Bitte einloggen.")
+    st.info("👈 Bitte einloggen. - Merci de te connecter.")

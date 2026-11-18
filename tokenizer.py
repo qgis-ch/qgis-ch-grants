@@ -1,11 +1,8 @@
-import os
 import secrets
-import string
 
 # Konfiguration
 ANZAHL_TOKENS = 200
 TOKEN_LAENGE = 8
-OUTPUT_FILE = "data/tokens.txt"
 
 # Alphabet ohne ähnliche Zeichen (Kein I, l, 1, 0, O)
 alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
