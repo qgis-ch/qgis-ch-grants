@@ -1,3 +1,18 @@
 [browser]
 # Keine Nutzungsstatistiken an Streamlit senden (Datenschutz, nDSG)
 gatherUsageStats = false
+
+[server]
+# Nur WebSocket-Verbindungen mit diesem Host-Header annehmen (Schutz gegen DNS-Rebinding).
+# Der Reverse Proxy muss den originalen Host weiterreichen (nginx: proxy_set_header Host $host).
+# Lokal testen: streamlit run app.py --server.allowedHosts=localhost
+# "*.qgis.ch" deckt alle Subdomains ab (www, grants2027, ...), aber nicht qgis.ch selbst
+allowedHosts = ["qgis.ch", "*.qgis.ch"]
+# Maximale Grösse einer WebSocket-Nachricht in MB, in beide Richtungen (Standard: 200).
+# Die grösste Nachricht der App (Logo-Animation) hat rund 11 KB.
+maxMessageSize = 5
+
+[client]
+# Besucher sehen bei Fehlern nur eine allgemeine Meldung, keine Pfade oder Quellcode.
+# Der volle Traceback steht weiterhin im Server-Log (docker logs).
+showErrorDetails = "none"

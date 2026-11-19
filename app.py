@@ -4,6 +4,7 @@ import sqlite3
 import pandas as pd
 import base64
 import hmac
+import logging
 import math
 import os
 import random
@@ -25,6 +26,13 @@ EMAIL_MAX_LENGTH = 254
 EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}$")
 CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
+# Fehler landen mit Traceback im Server-Log (docker logs), Besucher sehen nur diese Meldungen
+logger = logging.getLogger("qgis_ch_grants")
+MSG_UNAVAILABLE = ("Die Abstimmung ist zurzeit nicht verfügbar, bitte später erneut versuchen. "
+                   "- Le vote n'est pas disponible pour le moment, merci de réessayer plus tard.")
+MSG_DB_ERROR = ("Technischer Fehler, bitte später erneut versuchen. "
+                "- Erreur technique, merci de réessayer plus tard.")
+
 def is_valid_email(email):
     return len(email) <= EMAIL_MAX_LENGTH and EMAIL_RE.match(email) is not None
 
@@ -42,7 +50,12 @@ def load_config():
     with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
         return json.load(f)
 
-config = load_config()
+try:
+    config = load_config()
+except (OSError, ValueError):  # ValueError deckt auch json.JSONDecodeError ab
+    logger.exception("Konfiguration %s konnte nicht geladen werden", CONFIG_FILE)
+    st.error(MSG_UNAVAILABLE)
+    st.stop()
 
 # --- DATENBANK & MIGRATION ---
 def init_db():
@@ -100,21 +113,26 @@ def clear_admin_attempts():
     conn.close()
 
 def check_token_status(token):
+    """Gibt "OK", "INVALID", "USED", "ERROR_NO_TOKEN_FILE" oder "ERROR" zurück."""
     if not os.path.exists(TOKENS_FILE):
         return "ERROR_NO_TOKEN_FILE"
-    
-    with open(TOKENS_FILE, 'r') as f:
-        valid_tokens = [line.strip() for line in f if line.strip()]
-    
-    if token not in valid_tokens:
-        return "INVALID"
-        
-    conn = sqlite3.connect(DB_FILE)
-    c = conn.cursor()
-    c.execute("SELECT 1 FROM votes WHERE token=?", (token,))
-    exists = c.fetchone()
-    conn.close()
-    
+
+    try:
+        with open(TOKENS_FILE, 'r') as f:
+            valid_tokens = [line.strip() for line in f if line.strip()]
+
+        if token not in valid_tokens:
+            return "INVALID"
+
+        conn = sqlite3.connect(DB_FILE)
+        try:
+            exists = conn.execute("SELECT 1 FROM votes WHERE token=?", (token,)).fetchone()
+        finally:
+            conn.close()
+    except (OSError, sqlite3.Error):
+        logger.exception("Token-Prüfung fehlgeschlagen")
+        return "ERROR"
+
     if exists:
         return "USED"
     return "OK"
@@ -134,6 +152,7 @@ def save_vote(token, email, selected_ids, total_cost):
     except sqlite3.IntegrityError:
         return "USED"
     except sqlite3.Error:
+        logger.exception("Stimme konnte nicht gespeichert werden")
         return "ERROR"
 
 # --- GUI LOGIK ---
@@ -143,7 +162,12 @@ st.set_page_config(page_title=config['titel'], page_icon="📊")
 if os.path.exists(LOGO_FILE):
     st.image(LOGO_FILE, width=200, alt="QGIS-CH Logo")
 
-init_db()
+try:
+    init_db()
+except sqlite3.Error:
+    logger.exception("Datenbank %s konnte nicht initialisiert werden", DB_FILE)
+    st.error(MSG_UNAVAILABLE)
+    st.stop()
 
 if 'user_type' not in st.session_state:
     st.session_state.user_type = None
@@ -220,17 +244,26 @@ with st.sidebar:
                 admin_pw = st.text_input("Admin Passwort", type="password", key="admin_pw")
                 admin_submitted = st.form_submit_button("Login", key="admin_login_button")
             if admin_submitted:
-                wait = admin_lock_remaining()
-                if wait > 0:
-                    st.error(f"Zu viele Fehlversuche. Bitte in {math.ceil(wait / 60)} Min. erneut versuchen.")
-                else:
-                    record_admin_attempt()  # vor dem Vergleich zählen, damit parallele Versuche nicht durchrutschen
-                    if check_admin_password(admin_pw):
-                        clear_admin_attempts()
-                        st.session_state.user_type = 'admin'
-                        st.rerun()
+                try:
+                    wait = admin_lock_remaining()
+                    if wait > 0:
+                        st.error(f"Zu viele Fehlversuche. Bitte in {math.ceil(wait / 60)} Min. erneut versuchen.")
+                        login_ok = False
                     else:
-                        st.error("Falsches Passwort")
+                        record_admin_attempt()  # vor dem Vergleich zählen, damit parallele Versuche nicht durchrutschen
+                        login_ok = check_admin_password(admin_pw)
+                        if login_ok:
+                            clear_admin_attempts()
+                        else:
+                            st.error("Falsches Passwort")
+                except sqlite3.Error:
+                    # Ohne funktionierende Sperre kein Login (fail closed)
+                    logger.exception("Admin-Login: Datenbankfehler")
+                    st.error("Datenbankfehler, Login nicht möglich. Details im Server-Log.")
+                    login_ok = False
+                if login_ok:
+                    st.session_state.user_type = 'admin'
+                    st.rerun()
 
 # --- VOTER VIEW ---
 if st.session_state.user_type == 'voter':
@@ -316,9 +349,16 @@ if st.session_state.user_type == 'voter':
 elif st.session_state.user_type == 'admin':
     st.title("Admin Dashboard 🔒")
     
-    conn = sqlite3.connect(DB_FILE)
-    df = pd.read_sql_query("SELECT * FROM votes", conn)
-    conn.close()
+    try:
+        conn = sqlite3.connect(DB_FILE)
+        try:
+            df = pd.read_sql_query("SELECT * FROM votes", conn)
+        finally:
+            conn.close()
+    except (sqlite3.Error, pd.errors.DatabaseError):  # pandas verpackt sqlite-Fehler in DatabaseError
+        logger.exception("Stimmen konnten nicht gelesen werden")
+        st.error("Datenbankfehler, Stimmen können nicht angezeigt werden. Details im Server-Log.")
+        st.stop()
     
     st.metric("Abgegebene Stimmen", len(df))
     
@@ -425,5 +465,7 @@ else:
             st.error("Code bereits verwendet. - Code déjà utilisé.")
         elif status == "ERROR_NO_TOKEN_FILE":
             st.error("Die Abstimmung ist noch nicht eingerichtet. - Le vote n'est pas encore configuré.")
+        elif status == "ERROR":
+            st.error(MSG_DB_ERROR)
         else:
             st.error("Ungültiger Code. - Code invalide.")
