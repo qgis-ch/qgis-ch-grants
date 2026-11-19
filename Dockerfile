@@ -12,6 +12,7 @@ RUN apt-get update && apt-get install -y \
 COPY *.py .
 COPY logo.png .
 COPY requirements.txt .
+COPY .streamlit/ .streamlit/
 
 RUN pip3 install --no-cache-dir -r requirements.txt
 

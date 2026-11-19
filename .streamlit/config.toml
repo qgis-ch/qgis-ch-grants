@@ -1,0 +1,3 @@
+[browser]
+# Keine Nutzungsstatistiken an Streamlit senden (Datenschutz, nDSG)
+gatherUsageStats = false

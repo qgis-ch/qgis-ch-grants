@@ -28,6 +28,10 @@ CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 def is_valid_email(email):
     return len(email) <= EMAIL_MAX_LENGTH and EMAIL_RE.match(email) is not None
 
+def fmt_amount(n):
+    """Betrag im Schweizer Format mit Apostroph als Tausendertrennzeichen (10'000)."""
+    return f"{n:,}".replace(",", "'")
+
 def csv_safe(value):
     """Verhindert Formel-Injection in Excel/LibreOffice (OWASP CSV Injection)."""
     if isinstance(value, str) and value.startswith(CSV_FORMULA_PREFIXES):
@@ -137,7 +141,7 @@ st.set_page_config(page_title=config['titel'], page_icon="📊")
 
 # Logo anzeigen falls vorhanden
 if os.path.exists(LOGO_FILE):
-    st.image(LOGO_FILE, width=200)
+    st.image(LOGO_FILE, width=200, alt="QGIS-CH Logo")
 
 init_db()
 
@@ -199,45 +203,23 @@ def logout():
     st.rerun()
 
 with st.sidebar:
-    st.header("Login")
-
-    # Nach dem Login wird der Login-Button der jeweiligen Rolle zum Logout-Button
-    logged_in = st.session_state.user_type is not None
-    if logged_in:
+    if st.session_state.user_type is not None:
         mode = "Abstimmung" if st.session_state.user_type == 'voter' else "Admin-Bereich"
         st.caption(f"Angemeldet: {mode}")
+        if st.button("Logout", key="logout_button"):
+            logout()
     else:
-        mode = st.radio("Modus", ["Abstimmung", "Admin-Bereich"])
-
-    if mode == "Abstimmung":
-        if not logged_in:
-            # Tokens bestehen nur aus Grossbuchstaben und Ziffern: Leerzeichen und Kleinschreibung tolerieren
-            token_input = st.text_input("Zugangscode - Code d'accès", type="password").strip().upper()
-        if st.button("Logout" if logged_in else "Starten", key="voter_auth_button"):
-            if logged_in:
-                logout()
-            status = check_token_status(token_input)
-            if status == "OK":
-                st.session_state.user_type = 'voter'
-                st.session_state.token = token_input
-                st.session_state.vote_done = False
-                st.rerun()
-            elif status == "USED":
-                st.error("Code bereits verwendet. - Code déjà utilisé.")
-            elif status == "ERROR_NO_TOKEN_FILE":
-                st.error("Die Abstimmung ist noch nicht eingerichtet. - Le vote n'est pas encore configuré.")
-            else:
-                st.error("Ungültiger Code. - Code invalide.")
-
-    elif mode == "Admin-Bereich":
-        if not logged_in and not ADMIN_PASSWORD:
+        # Wähler melden sich in der Hauptansicht an (auf dem Handy ist die Sidebar eingeklappt),
+        # die Sidebar enthält nur den Admin-Login.
+        st.header("Admin")
+        if not ADMIN_PASSWORD:
             st.error("Admin-Login deaktiviert: ADMIN_PASSWORD ist nicht gesetzt.")
         else:
-            if not logged_in:
-                admin_pw = st.text_input("Admin Passwort", type="password")
-            if st.button("Logout" if logged_in else "Login", key="admin_auth_button"):
-                if logged_in:
-                    logout()
+            # Formular, damit Enter im Passwortfeld das Login auslöst
+            with st.form("admin_login_form"):
+                admin_pw = st.text_input("Admin Passwort", type="password", key="admin_pw")
+                admin_submitted = st.form_submit_button("Login", key="admin_login_button")
+            if admin_submitted:
                 wait = admin_lock_remaining()
                 if wait > 0:
                     st.error(f"Zu viele Fehlversuche. Bitte in {math.ceil(wait / 60)} Min. erneut versuchen.")
@@ -258,12 +240,12 @@ if st.session_state.user_type == 'voter':
     currency = config['waehrung']
 
     # E-Mail Abfrage
-    email = st.text_input("Deine offizielle QGIS-CH-Mitglieder-E-Mail-Adresse (Pflichtfeld). - Ton adresse e-mail officielle de membre QGIS-CH (obligatoire).", placeholder="name@beispiel.ch", max_chars=EMAIL_MAX_LENGTH).strip()
+    email = st.text_input("Deine offizielle QGIS-CH-Mitglieder-E-Mail-Adresse (Pflichtfeld). - Ton adresse e-mail officielle de membre QGIS-CH (obligatoire).", placeholder="name@beispiel.ch", max_chars=EMAIL_MAX_LENGTH, key="email").strip()
     st.caption("🔒 Datenschutz: Deine E-Mail-Adresse wird zusammen mit deiner Stimme gespeichert und ist für die Admins einsehbar. Sie dient nur der Prüfung der Mitgliedschaft. "
                "- Protection des données : ton adresse e-mail est enregistrée avec ton vote et visible pour les administrateurs. Elle sert uniquement à vérifier l'adhésion.")
 
-    st.write("---")
-    st.write(f"Wähle deine Favoriten aus, insgesamt höchstens {limit:,} {currency}. - Choisis tes favoris, au total {limit:,} {currency} au maximum.")
+    st.divider()
+    st.write(f"Wähle deine Favoriten aus, insgesamt höchstens {fmt_amount(limit)} {currency}. - Choisis tes favoris, au total {fmt_amount(limit)} {currency} au maximum.")
 
     # Checkboxen für Projekte
     selected = []
@@ -271,7 +253,8 @@ if st.session_state.user_type == 'voter':
         label = f"**{p['name']}**"
         if p.get('beschreibung'):
             label += f" - _{p['beschreibung']}_"
-        if st.checkbox(f"{label}  \n💰 {p['kosten']:,} {currency}", key=p['id']):
+        # Präfix, damit Projekt-IDs nicht mit anderen Widget-Keys kollidieren
+        if st.checkbox(f"{label}  \n💰 {fmt_amount(p['kosten'])} {currency}", key=f"proj_{p['id']}"):
             selected.append(p)
 
     selected_ids = [p['id'] for p in selected]
@@ -280,16 +263,16 @@ if st.session_state.user_type == 'voter':
     over_budget = current_total > limit
 
     # Zusammenfassung vor dem Absenden
-    st.write("---")
+    st.divider()
     st.subheader("Deine Auswahl - Ta sélection")
     if selected:
-        st.markdown("\n".join(f"- {p['name']}: {p['kosten']:,} {currency}" for p in selected))
+        st.markdown("\n".join(f"- {p['name']}: {fmt_amount(p['kosten'])} {currency}" for p in selected))
     st.progress(min(current_total / limit, 1.0) if limit > 0 else 0.0,
-                text=f"{current_total:,} / {limit:,} {currency}")
+                text=f"{fmt_amount(current_total)} / {fmt_amount(limit)} {currency}")
 
     # Gründe, warum noch nicht abgestimmt werden kann
     if over_budget:
-        st.error(f"⚠️ Budget um {-remaining:,} {currency} überschritten. - Budget dépassé de {-remaining:,} {currency}.")
+        st.error(f"⚠️ Budget um {fmt_amount(-remaining)} {currency} überschritten. - Budget dépassé de {fmt_amount(-remaining)} {currency}.")
     missing = []
     if not selected:
         missing.append("Bitte mindestens ein Projekt auswählen. - Choisis au moins un projet.")
@@ -302,7 +285,7 @@ if st.session_state.user_type == 'voter':
     if can_vote:
         st.caption("Nach dem Absenden kann die Stimme nicht mehr geändert werden. - Une fois envoyé, le vote ne peut plus être modifié.")
 
-    if st.button("✅ Abstimmen - Voter", type="primary", disabled=not can_vote, width="stretch"):
+    if st.button("✅ Abstimmen - Voter", type="primary", disabled=not can_vote, width="stretch", key="vote_button"):
         result = save_vote(st.session_state.token, email, selected_ids, current_total)
         if result == "OK":
             st.session_state.pop('token', None)
@@ -317,16 +300,16 @@ if st.session_state.user_type == 'voter':
 
     # SIDEBAR Budget-Anzeige (Live-Update)
     with st.sidebar:
-        st.write("---")
+        st.divider()
         st.subheader("💰 Budget")
 
         if over_budget:
-            st.error(f"**Überschritten! - Dépassé !**  \n{-remaining:,} {currency}")
+            st.error(f"{fmt_amount(-remaining)} {currency}", title="Überschritten! - Dépassé !")
         elif current_total == 0:
-            st.info(f"**Verfügbar - Disponible:**  \n{limit:,} {currency}")
+            st.info(f"{fmt_amount(limit)} {currency}", title="Verfügbar - Disponible")
         else:
-            st.success(f"**Verbleibend - Restant:**  \n{remaining:,} {currency}")
-            st.caption(f"Ausgewählt - Sélectionné: {current_total:,} {currency}")
+            st.success(f"{fmt_amount(remaining)} {currency}", title="Verbleibend - Restant")
+            st.caption(f"Ausgewählt - Sélectionné: {fmt_amount(current_total)} {currency}")
 
 
 # --- ADMIN VIEW ---
@@ -352,22 +335,34 @@ elif st.session_state.user_type == 'admin':
         proj_map = {p['id']: p for p in config['projekte']}
 
         # Alle Projekte aus der Config, auch solche ohne Stimmen
-        rows = [{'Projekt Name': p['name'], 'stimmen': int(vote_counts.get(p['id'], 0)), 'Kosten': p['kosten']}
+        rows = [{'Projekt': p['name'], 'Stimmen': int(vote_counts.get(p['id'], 0)), 'Kosten': p['kosten']}
                 for p in config['projekte']]
         # Stimmen für IDs, die nicht (mehr) in der Config stehen
-        rows += [{'Projekt Name': f"Unbekannt ({pid})", 'stimmen': int(n), 'Kosten': 0}
+        rows += [{'Projekt': f"Unbekannt ({pid})", 'Stimmen': int(n), 'Kosten': 0}
                  for pid, n in vote_counts.items() if pid not in proj_map]
 
         ranking = pd.DataFrame(rows)
-        ranking['Volumen (Stimmen * Kosten)'] = ranking['stimmen'] * ranking['Kosten']
-        ranking = ranking.sort_values(['stimmen', 'Projekt Name'], ascending=[False, True]).reset_index(drop=True)
+        ranking['Volumen'] = ranking['Stimmen'] * ranking['Kosten']
+        ranking = ranking.sort_values(['Stimmen', 'Projekt'], ascending=[False, True]).reset_index(drop=True)
         ranking.index = ranking.index + 1  # Rang ab 1
+        ranking.index.name = 'Rang'
 
+        currency = config['waehrung']
         st.subheader("Rangliste")
-        st.dataframe(ranking, width="stretch")
+        st.dataframe(
+            ranking,
+            width="stretch",
+            column_config={
+                # "localized": Tausendertrennzeichen gemäss Browser-Locale (de-CH: 10’000)
+                'Kosten': st.column_config.NumberColumn(f"Kosten ({currency})", format="localized"),
+                'Volumen': st.column_config.NumberColumn(f"Volumen ({currency})", format="localized",
+                                                         help="Stimmen × Kosten"),
+            },
+            alt="Rangliste der Projekte nach Anzahl Stimmen",
+        )
 
         # 2. Detaillierter CSV Export für Admins
-        st.subheader("Daten Export")
+        st.subheader("Datenexport")
         
         # Wir bauen den DataFrame um, damit er lesbarer ist
         export_data = []
@@ -393,10 +388,11 @@ elif st.session_state.user_type == 'admin':
         csv = export_df.to_csv(index=False).encode('utf-8')
         
         st.download_button(
-            "Detaillierte CSV Herunterladen", 
+            "Detaillierte CSV herunterladen",
             data=csv, 
             file_name="budget_abstimmung_detail.csv", 
-            mime="text/csv"
+            mime="text/csv",
+            key="csv_download",
         )
     else:
         st.info("Noch keine Daten.")
@@ -405,9 +401,29 @@ elif st.session_state.get('vote_done'):
     if st.session_state.pop('celebrate', False):
         logo_celebration()
     st.success("Stimme gespeichert! Vielen Dank. - Vote enregistré ! Merci beaucoup.")
-    if st.button("Zurück zum Start - Retour au début"):
+    if st.button("Zurück zum Start - Retour au début", key="back_button"):
         st.session_state.vote_done = False
         st.rerun()
 
+# --- LOGIN WÄHLER ---
 else:
-    st.info("👈 Bitte einloggen. - Merci de te connecter.")
+    st.title(config['titel'])
+    # Formular, damit Enter im Code-Feld das Login auslöst
+    with st.form("voter_login_form"):
+        token_input = st.text_input("Zugangscode - Code d'accès", type="password", key="token_input")
+        voter_submitted = st.form_submit_button("Starten - Commencer", type="primary", key="voter_login_button")
+    if voter_submitted:
+        # Tokens bestehen nur aus Grossbuchstaben und Ziffern: Leerzeichen und Kleinschreibung tolerieren
+        token = token_input.strip().upper()
+        status = check_token_status(token)
+        if status == "OK":
+            st.session_state.user_type = 'voter'
+            st.session_state.token = token
+            st.session_state.vote_done = False
+            st.rerun()
+        elif status == "USED":
+            st.error("Code bereits verwendet. - Code déjà utilisé.")
+        elif status == "ERROR_NO_TOKEN_FILE":
+            st.error("Die Abstimmung ist noch nicht eingerichtet. - Le vote n'est pas encore configuré.")
+        else:
+            st.error("Ungültiger Code. - Code invalide.")
